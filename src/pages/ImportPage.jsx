@@ -9,6 +9,7 @@ import { MacIcon, MacPageHeader } from '../components/MacUI'
 const DB_NAME = 'vocab-quiz-fs'
 const STORE = 'file-handles'
 const KEY = 'excel-handle'
+const FILE_TIMEOUT_MS = 15000
 
 function openDB() {
   return new Promise((resolve, reject) => {
@@ -37,15 +38,46 @@ async function loadHandle() {
   })
 }
 
+async function removeHandle() {
+  const db = await openDB()
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite')
+    tx.objectStore(STORE).delete(KEY)
+    tx.oncomplete = resolve
+    tx.onerror = () => reject(tx.error)
+  })
+}
+
+function withTimeout(promise, ms, code) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error(code), { code })), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+function getImportErrorMessage(error) {
+  if (error?.code === 'import/load-timeout') return '서버에서 기존 단어장을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.'
+  if (error?.code === 'import/save-timeout') return '서버 저장 응답이 늦어지고 있어요. 잠시 후 단어장을 새로고침해 확인해 주세요.'
+  if (error?.code === 'import/file-timeout') return '엑셀 파일을 여는 데 시간이 너무 오래 걸렸어요. 파일을 다시 선택해 주세요.'
+  if (error?.code === 'import/permission-denied') return '저장된 파일의 접근 권한이 만료됐어요. 파일을 다시 선택해 주세요.'
+  if (error?.code === 'import/no-words') return '불러올 단어가 없어요. A열 영단어와 B열 뜻을 확인해 주세요.'
+  if (error?.code === 'permission-denied') return 'Firebase 저장 권한이 없어요. 다시 로그인한 뒤 시도해 주세요.'
+  if (error?.code === 'unavailable') return '서버에 연결할 수 없어요. 인터넷 연결을 확인해 주세요.'
+  return '파일을 불러오지 못했어요. 파일을 다시 선택하거나 잠시 후 재시도해 주세요.'
+}
+
 const supportsFileAccess = typeof window !== 'undefined' && 'showOpenFilePicker' in window
 
 // ── 컴포넌트 ───────────────────────────────────────────────────────────────
 export default function ImportPage() {
   const { user } = useAuth()
-  const { words, setWords } = useData()
+  const { setWords, refresh } = useData()
   const inputRef = useRef(null)
-  const [status, setStatus] = useState(null) // null | 'loading' | { added, updated, removed } | 'error'
+  const [status, setStatus] = useState(null) // null | 'loading' | result | 'error'
   const [savedHandle, setSavedHandle] = useState(null) // FileSystemFileHandle
+  const [progressText, setProgressText] = useState('')
+  const [errorMessage, setErrorMessage] = useState('')
 
   // 저장된 파일 핸들 복원
   useEffect(() => {
@@ -53,32 +85,75 @@ export default function ImportPage() {
     loadHandle().then(setSavedHandle).catch(() => {})
   }, [])
 
+  function startLoading(message) {
+    setStatus('loading')
+    setProgressText(message)
+    setErrorMessage('')
+  }
+
+  async function handleImportError(error) {
+    console.error('[ImportPage] Excel import failed:', error)
+    setStatus('error')
+    setProgressText('')
+    setErrorMessage(getImportErrorMessage(error))
+    await refresh().catch(() => {})
+  }
+
   // 공통: rows → Firestore 저장
   async function processFile(file) {
-    const rows = await parseExcel(file)
-    if (rows.length === 0) { setStatus('error'); return }
-    const result = await importWords(user.uid, rows, words)
+    setProgressText('엑셀 파일 읽는 중...')
+    const rows = await withTimeout(parseExcel(file), FILE_TIMEOUT_MS, 'import/file-timeout')
+    if (rows.length === 0) throw Object.assign(new Error('import/no-words'), { code: 'import/no-words' })
+
+    setProgressText(`단어 ${rows.length}개 확인 · 서버 데이터 비교 중...`)
+    const result = await importWords(user.uid, rows, null, ({ completed, total }) => {
+      setProgressText(total === 0
+        ? '변경 사항 확인 완료...'
+        : `서버에 저장 중... ${completed}/${total}`)
+    })
     setWords(result.words)
-    setStatus({ added: result.added, updated: result.updated, removed: result.removed })
+    setProgressText('')
+    setStatus({
+      added: result.added,
+      updated: result.updated,
+      unchanged: result.unchanged,
+      removed: result.removed,
+    })
   }
 
   // ① 기억된 파일로 바로 동기화
   async function handleQuickSync() {
     if (!savedHandle) return
-    setStatus('loading')
+    startLoading('저장된 파일 접근 권한 확인 중...')
     try {
-      let perm = await savedHandle.queryPermission({ mode: 'read' })
-      if (perm !== 'granted') perm = await savedHandle.requestPermission({ mode: 'read' })
-      if (perm !== 'granted') { setStatus('error'); return }
-      await processFile(await savedHandle.getFile())
-    } catch {
-      setStatus('error')
+      let permission = await withTimeout(
+        savedHandle.queryPermission({ mode: 'read' }),
+        FILE_TIMEOUT_MS,
+        'import/file-timeout',
+      )
+      if (permission !== 'granted') {
+        permission = await withTimeout(
+          savedHandle.requestPermission({ mode: 'read' }),
+          FILE_TIMEOUT_MS,
+          'import/file-timeout',
+        )
+      }
+      if (permission !== 'granted') {
+        await removeHandle().catch(() => {})
+        setSavedHandle(null)
+        throw Object.assign(new Error('import/permission-denied'), { code: 'import/permission-denied' })
+      }
+      setProgressText('엑셀 파일 여는 중...')
+      const file = await withTimeout(savedHandle.getFile(), FILE_TIMEOUT_MS, 'import/file-timeout')
+      await processFile(file)
+    } catch (error) {
+      await handleImportError(error)
     }
   }
 
   // ② File System Access API로 파일 선택 후 기억
   async function handlePickAndRemember() {
-    setStatus('loading')
+    startLoading('엑셀 파일 선택 대기 중...')
     try {
       const [handle] = await window.showOpenFilePicker({
         types: [{ description: 'Excel 파일', accept: { 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx', '.xls'] } }],
@@ -86,10 +161,12 @@ export default function ImportPage() {
       })
       await saveHandle(handle).catch(() => {}) // 저장 실패해도 계속
       setSavedHandle(handle)
-      await processFile(await handle.getFile())
+      setProgressText('엑셀 파일 여는 중...')
+      const file = await withTimeout(handle.getFile(), FILE_TIMEOUT_MS, 'import/file-timeout')
+      await processFile(file)
     } catch (e) {
       if (e?.name === 'AbortError') setStatus(null) // 취소
-      else setStatus('error')
+      else await handleImportError(e)
     }
   }
 
@@ -97,11 +174,11 @@ export default function ImportPage() {
   async function handleFileInput(e) {
     const file = e.target.files?.[0]
     if (!file) return
-    setStatus('loading')
+    startLoading('엑셀 파일 읽는 중...')
     try {
       await processFile(file)
-    } catch {
-      setStatus('error')
+    } catch (error) {
+      await handleImportError(error)
     }
     e.target.value = ''
   }
@@ -166,14 +243,21 @@ export default function ImportPage() {
         </>
       )}
 
+      {status === 'loading' && (
+        <div className="mac-panel mt-4 p-4" role="status" aria-live="polite">
+          <p className="mb-3 text-center text-sm font-bold text-gray-700">{progressText}</p>
+          <div className="mac-progress mx-auto" />
+        </div>
+      )}
+
       {/* 결과 메시지 */}
       {status && status !== 'loading' && (
         <div className={`mac-panel mt-4 p-4 text-sm font-medium ${
           status === 'error' ? 'bg-red-50 text-red-700' : 'bg-green-50 text-green-700'
         }`}>
           {status === 'error'
-            ? '파일을 읽는 중 오류가 발생했어요. 파일을 다시 선택해 주세요.'
-            : `완료! 추가 ${status.added}개 · 업데이트 ${status.updated}개 · 삭제 ${status.removed}개`}
+            ? errorMessage
+            : `완료! 추가 ${status.added}개 · 업데이트 ${status.updated}개 · 변경 없음 ${status.unchanged}개 · 삭제 ${status.removed}개`}
         </div>
       )}
     </div>
