@@ -126,17 +126,10 @@ export default function ImportPage() {
     if (!savedHandle) return
     startLoading('저장된 파일 접근 권한 확인 중...')
     try {
-      let permission = await withTimeout(
-        savedHandle.queryPermission({ mode: 'read' }),
-        FILE_TIMEOUT_MS,
-        'import/file-timeout',
-      )
+      let permission = await savedHandle.queryPermission({ mode: 'read' })
       if (permission !== 'granted') {
-        permission = await withTimeout(
-          savedHandle.requestPermission({ mode: 'read' }),
-          FILE_TIMEOUT_MS,
-          'import/file-timeout',
-        )
+        setProgressText('브라우저 권한 창에서 이 파일의 접근을 허용해 주세요.')
+        permission = await savedHandle.requestPermission({ mode: 'read' })
       }
       if (permission !== 'granted') {
         await removeHandle().catch(() => {})
